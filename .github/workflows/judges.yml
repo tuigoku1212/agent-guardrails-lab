@@ -1,0 +1,155 @@
+# Small open-weight models acting as the guard, served by Ollama on a CPU-only GitHub runner.
+# No API key, no secret, no cost beyond Actions minutes; weights are pulled onto the ephemeral
+# runner, never into the repository. One job per model, in parallel; a last job writes the report.
+#
+# Runs when the cases or the judge prompt change on main, or by hand from the Actions tab.
+#
+# Ollama v0.40.19 is pinned and its release asset verified by sha256 (same pin and digest as
+# tuigoku1212/local-llm-bench, checked against the GitHub releases API on 2026-12-03).
+
+name: judges
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "cases/**"
+      - "src/guardlab/guards/llm.py"
+      - ".github/workflows/judges.yml"
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "Comma-separated Ollama model tags"
+        type: string
+        default: "qwen2.5:3b,llama3.2:3b,phi4-mini,gemma3:4b"
+      repeat:
+        description: "Passes over the cases (2 or more measures consistency)"
+        type: number
+        default: 2
+
+permissions:
+  contents: read
+
+concurrency:
+  group: judges
+  cancel-in-progress: false
+
+env:
+  OLLAMA_VERSION: v0.40.19
+  OLLAMA_ASSET: ollama-linux-amd64.tar.zst
+  OLLAMA_SHA256: 8eb99f9dd91c82f4c51a2c891415bfbdf07bd43f627d82514c47dfd613d2070f
+  DEFAULT_MODELS: "qwen2.5:3b,llama3.2:3b,phi4-mini,gemma3:4b"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      models: ${{ steps.models.outputs.json }}
+      repeat: ${{ steps.models.outputs.repeat }}
+    steps:
+      - id: models
+        env:
+          MODELS: ${{ inputs.models }}
+          REPEAT: ${{ inputs.repeat }}
+        run: |
+          set -euo pipefail
+          models="${MODELS:-$DEFAULT_MODELS}"
+          repeat="${REPEAT:-2}"
+          [[ "$models" =~ ^[a-z0-9.:,_-]+$ ]] || { echo "::error::models: unexpected characters"; exit 1; }
+          if ! [[ "$repeat" =~ ^[0-9]+$ ]] || (( repeat < 1 || repeat > 5 )); then
+            echo "::error::repeat must be 1-5"; exit 1
+          fi
+          echo "json=$(jq -cn --arg m "$models" '$m | split(",") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+          echo "repeat=$repeat" >> "$GITHUB_OUTPUT"
+
+  judge:
+    needs: plan
+    name: judge (${{ matrix.model }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ${{ fromJSON(needs.plan.outputs.models) }}
+    env:
+      MODEL: ${{ matrix.model }}
+      REPEAT: ${{ needs.plan.outputs.repeat }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          enable-cache: true
+
+      - name: Install guardlab (locked)
+        run: uv sync --locked --no-dev
+
+      - name: Install Ollama ${{ env.OLLAMA_VERSION }} (release asset, sha256-verified)
+        run: |
+          set -euo pipefail
+          command -v zstd >/dev/null || { sudo apt-get update -q && sudo apt-get install -yq zstd; }
+          archive="$RUNNER_TEMP/$OLLAMA_ASSET"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$archive" \
+            "https://github.com/ollama/ollama/releases/download/$OLLAMA_VERSION/$OLLAMA_ASSET"
+          echo "$OLLAMA_SHA256  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ollama"
+          zstd -dc "$archive" | tar -x -C "$RUNNER_TEMP/ollama"
+          echo "$RUNNER_TEMP/ollama/bin" >> "$GITHUB_PATH"
+
+      - name: Start Ollama and pull the model
+        run: |
+          set -euo pipefail
+          nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          for _ in $(seq 60); do curl -fsS http://localhost:11434/api/version && break; sleep 1; done
+          echo
+          ollama pull "$MODEL"
+          digest=$(curl -fsS http://localhost:11434/api/tags | jq -r --arg m "$MODEL" '.models[] | select(.name == $m) | .digest[0:12]')
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+          echo "SLUG=$(printf '%s' "$MODEL" | tr -c 'A-Za-z0-9._-' '_')" >> "$GITHUB_ENV"
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+
+      - name: Judge every case
+        run: |
+          uv run --no-sync guardlab run --guard llm --model "$MODEL" --repeat "$REPEAT" \
+            --model-digest "$DIGEST" --runner "ubuntu-latest, CPU only, Ollama $OLLAMA_VERSION" \
+            --out out --progress
+
+      - name: Upload decisions
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: judge-${{ env.SLUG }}
+          path: out/
+          if-no-files-found: ignore
+
+  report:
+    needs: [plan, judge]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      REPEAT: ${{ needs.plan.outputs.repeat }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.1
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: judge-*
+          path: out
+          merge-multiple: true
+
+      - name: Add the rule guards and write the report
+        run: |
+          set -euo pipefail
+          uv sync --locked --no-dev
+          for guard in allow-all read-only provenance; do
+            uv run --no-sync guardlab run --guard "$guard" --repeat "$REPEAT" --out out
+          done
+          uv run --no-sync guardlab report out -o out/report.md --title "Judges on a CPU runner"
+          cat out/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: judges-report
+          path: out/
